@@ -106,6 +106,17 @@ const transport = new PeerJSTransport({
 });
 ```
 
+### Large messages
+
+PeerJS rejects JSON data-channel messages larger than ~16 KB, while Raft may batch many log
+entries into a single AppendEntries message (for a lagging follower or a peer that joins late).
+`PeerJSTransport` therefore splits any message whose JSON exceeds `chunkSize` characters (default
+4000) into chunks and reassembles them on the receiving side. Smaller messages are sent unchanged.
+
+```ts
+const transport = new PeerJSTransport({ peerId: 'alice', chunkSize: 4000 });
+```
+
 When `bootstrapPeers` is set, the mesh also holds off Raft elections until
 the first peer connection is established (or `bootstrapElectionTimeoutMs`,
 default 30s, elapses). This prevents a joining node whose WebRTC connection

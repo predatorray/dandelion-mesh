@@ -870,3 +870,51 @@ test('close of a replaced connection does not emit peerDisconnected', (t) => {
   t.deepEqual(disconnected, []);
   t.deepEqual([...transport.connectedPeers], ['A']);
 });
+
+// ---------------------------------------------------------------------------
+// Chunking of large messages
+// ---------------------------------------------------------------------------
+
+test('large messages are sent in chunks and reassembled by the receiver', async (t) => {
+  const { mockPeer, transport } = create({ chunkSize: 200 });
+  mockPeer.simulateOpen('me');
+  transport.connect('bob');
+  const conn = mockPeer.outgoingConnections[0];
+  conn.simulateOpen();
+
+  const msg = { channel: 'raft', payload: 'x'.repeat(1000) };
+  await transport.send('bob', msg);
+  t.true(conn.sent.length > 4);
+  t.true(conn.sent.every((p) => JSON.stringify(p).length < 300));
+
+  // deliver the chunks back as incoming data: one message event with the whole message
+  const received: unknown[] = [];
+  transport.on('message', (_from, data) => received.push(data));
+  for (const p of conn.sent) conn.simulateData(p);
+  t.deepEqual(received, [msg]);
+
+  // small messages are not chunked
+  conn.sent.length = 0;
+  await transport.send('bob', { small: true });
+  t.deepEqual(conn.sent, [{ small: true }]);
+});
+
+test('broadcast chunks large messages and keeps per-connection order', async (t) => {
+  const { mockPeer, transport } = create({ chunkSize: 100 });
+  mockPeer.simulateOpen('me');
+  transport.connect('bob');
+  transport.connect('carol');
+  for (const c of mockPeer.outgoingConnections) c.simulateOpen();
+
+  const large = { payload: 'y'.repeat(500) };
+  // concurrent sends: the small one must not slip between the large one's chunks
+  await Promise.all([
+    transport.broadcast(large),
+    transport.send('bob', { after: true }),
+  ]);
+  for (const c of mockPeer.outgoingConnections) {
+    t.true(c.sent.length > 4);
+  }
+  const bob = mockPeer.outgoingConnections[0];
+  t.deepEqual(bob.sent[bob.sent.length - 1], { after: true });
+});
