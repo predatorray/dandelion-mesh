@@ -3,6 +3,7 @@ import Peer, { PeerConnectOption } from 'peerjs';
 import { unrefTimer } from '../utils/timers';
 
 import { Transport, TransportEventName, TransportEvents } from './Transport';
+import { ChunkAssembler, DEFAULT_CHUNK_SIZE, splitMessage } from './chunking';
 
 /** Minimal subset of PeerJS DataConnection used by PeerJSTransport. */
 export interface DataConnectionLike {
@@ -66,6 +67,12 @@ export interface PeerJSTransportOptions {
   peerId?: string;
   /** Automatic connection retry / reconnect behaviour */
   connectionRetry?: ConnectionRetryOptions;
+  /**
+   * Messages whose JSON is longer than this many characters are split into chunks and reassembled
+   * on the receiving side (default 4000). PeerJS rejects JSON messages over ~16 KB, which large
+   * Raft batches easily exceed.
+   */
+  chunkSize?: number;
 }
 
 const DEFAULT_RETRY_OPTIONS: Required<ConnectionRetryOptions> = {
@@ -85,6 +92,8 @@ interface ConnectionMeta {
   failureHandled: boolean;
   /** timer that fails the attempt if 'open' never fires */
   openTimer: ReturnType<typeof setTimeout> | null;
+  /** reassembles chunked messages received on this connection */
+  assembler: ChunkAssembler;
 }
 
 function isPeerLike(obj: unknown): obj is PeerLike {
@@ -114,6 +123,8 @@ export class PeerJSTransport implements Transport {
   >();
   private readonly retryAttempts = new Map<string, number>();
   private readonly retryOptions: Required<ConnectionRetryOptions>;
+  private readonly chunkSize: number;
+  private nextChunkId = 1;
   private closed = false;
   private _localPeerId: string | undefined;
   private readonly listeners: ListenerMap = {
@@ -145,6 +156,7 @@ export class PeerJSTransport implements Transport {
       ...DEFAULT_RETRY_OPTIONS,
       ...options?.connectionRetry,
     };
+    this.chunkSize = options?.chunkSize ?? DEFAULT_CHUNK_SIZE;
 
     this.peer.on('open', (id: string) => {
       this._localPeerId = id;
@@ -185,15 +197,28 @@ export class PeerJSTransport implements Transport {
     if (!conn) {
       throw new Error(`No connection to peer: ${remotePeerId}`);
     }
-    await conn.send(data);
+    await this.sendChunked(conn, data);
   }
 
   async broadcast(data: unknown): Promise<void> {
     const promises: Promise<void>[] = [];
     for (const conn of this.connections.values()) {
-      promises.push(Promise.resolve(conn.send(data)));
+      promises.push(this.sendChunked(conn, data));
     }
     await Promise.all(promises);
+  }
+
+  /**
+   * Send a message, split into chunks if it is too large for one data-channel message. All parts
+   * are handed to the connection synchronously so that messages sent concurrently cannot interleave
+   * with the chunks and the per-connection FIFO order is preserved.
+   */
+  private async sendChunked(
+    conn: DataConnectionLike,
+    data: unknown
+  ): Promise<void> {
+    const parts = splitMessage(data, this.chunkSize, this.nextChunkId++);
+    await Promise.all(parts.map((part) => conn.send(part)));
   }
 
   on<E extends TransportEventName>(
@@ -264,6 +289,7 @@ export class PeerJSTransport implements Transport {
       opened: false,
       failureHandled: false,
       openTimer: null,
+      assembler: new ChunkAssembler(),
     };
     this.connectionMeta.set(conn, meta);
 
@@ -316,7 +342,8 @@ export class PeerJSTransport implements Transport {
     });
 
     conn.on('data', (data: unknown) => {
-      this.emit('message', conn.peer, data);
+      const result = meta.assembler.accept(data);
+      if (result.complete) this.emit('message', conn.peer, result.data);
     });
 
     conn.on('close', () => {
