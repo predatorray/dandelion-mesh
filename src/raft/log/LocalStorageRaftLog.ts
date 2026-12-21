@@ -1,4 +1,4 @@
-import { StorageRaftLog } from './StorageRaftLog';
+import { StorageRaftLog, StorageRaftLogOptions } from './StorageRaftLog';
 
 /**
  * localStorage-backed Raft log implementation.
@@ -6,7 +6,7 @@ import { StorageRaftLog } from './StorageRaftLog';
  * may rejoin after a restart.
  */
 export class LocalStorageRaftLog<T = unknown> extends StorageRaftLog<T> {
-  constructor(namespace: string) {
-    super(localStorage, namespace);
+  constructor(namespace: string, options?: StorageRaftLogOptions) {
+    super(localStorage, namespace, options);
   }
 }

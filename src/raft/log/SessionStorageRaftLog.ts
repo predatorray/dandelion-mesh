@@ -21,7 +21,7 @@
  *
  */
 
-import { StorageRaftLog } from './StorageRaftLog';
+import { StorageRaftLog, StorageRaftLogOptions } from './StorageRaftLog';
 
 /**
  * sessionStorage-backed Raft log implementation.
@@ -29,7 +29,7 @@ import { StorageRaftLog } from './StorageRaftLog';
  * Useful for short-lived Raft groups or testing.
  */
 export class SessionStorageRaftLog<T = unknown> extends StorageRaftLog<T> {
-  constructor(namespace: string) {
-    super(sessionStorage, namespace);
+  constructor(namespace: string, options?: StorageRaftLogOptions) {
+    super(sessionStorage, namespace, options);
   }
 }
