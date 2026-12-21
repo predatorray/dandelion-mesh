@@ -86,6 +86,17 @@ const mesh = new DandelionMesh(transport, {
 // allowing a peer to rejoin and catch up from where it left off.
 ```
 
+Web storage quotas are small (about 5 MB). If a write fails, the storage-backed logs keep working
+in memory instead of throwing from inside the Raft node, and remove the stored entries so a reload
+starts fresh and catches up from the leader. The term and vote are still persisted. Use the
+`onStorageError` option (or the `degraded` getter) to find out:
+
+```ts
+const raftLog = new SessionStorageRaftLog('my-game-room', {
+  onStorageError: (err) => console.warn('Raft log is now in memory only', err),
+});
+```
+
 ### Connection resiliency
 
 `PeerJSTransport` automatically retries failed connection attempts with
