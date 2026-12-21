@@ -201,7 +201,10 @@ stateDiagram-v2
 
 - **Raft consensus** — Full implementation per the [Raft paper](https://raft.github.io/raft.pdf):
   - Leader election with randomized timeouts (2000–4000ms default)
-  - Log replication with AppendEntries consistency checks
+  - Log replication with AppendEntries consistency checks; followers that fail the check return
+    a conflict index so the leader backs off a whole term at a time instead of one entry per round trip
+  - The leader announces a new commit index immediately, so followers apply entries one round trip
+    after the leader instead of waiting for the next heartbeat
   - Commitment only for current-term entries (Figure 8 safety)
   - Dynamic membership updates as peers join/leave
 

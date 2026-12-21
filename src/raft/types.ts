@@ -43,6 +43,12 @@ export interface AppendEntriesResult {
   responderId: string;
   /** The index of the last entry the follower accepted (for updating matchIndex) */
   matchIndex: number;
+  /**
+   * On a failed consistency check: the index the leader should retry from (the follower's log
+   * length + 1 if it is too short, or the first index of the conflicting term). Lets the leader
+   * skip back over many entries at once instead of one per round trip.
+   */
+  conflictIndex?: number;
 }
 
 export type RaftMessage<T = unknown> =
