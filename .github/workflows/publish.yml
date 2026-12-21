@@ -21,8 +21,9 @@ jobs:
           cache: npm
       # Trusted publishing (OIDC) requires npm >= 11.5.1, but Node 22 bundles
       # npm 10.x, which silently falls back to the placeholder auth token and
-      # the registry rejects the publish with E404.
-      - run: npm install -g npm@latest
+      # the registry rejects the publish with E404. Pin the major version so a
+      # new npm major cannot break releases unnoticed (npm 12 broke `npm test`).
+      - run: npm install -g npm@11
       - run: npm ci
       - run: npm test
       - run: npm publish --provenance --access public
