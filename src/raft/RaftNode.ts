@@ -383,13 +383,18 @@ export class RaftNode<T = unknown> {
     if (args.prevLogIndex > 0) {
       const prevTerm = this.log.getTerm(args.prevLogIndex);
       if (prevTerm === 0 && args.prevLogIndex > this.log.lastIndex()) {
-        // We don't have an entry at prevLogIndex
+        // We don't have an entry at prevLogIndex: retry right after our last entry
+        reply.conflictIndex = this.log.lastIndex() + 1;
         this.resetElectionTimer();
         this.sendMessage(args.leaderId, reply);
         return;
       }
       if (prevTerm !== args.prevLogTerm) {
-        // Conflict: delete this entry and everything after
+        // Conflict: skip back to the first entry of the conflicting term, then delete
+        // this entry and everything after
+        let first = args.prevLogIndex;
+        while (first > 1 && this.log.getTerm(first - 1) === prevTerm) first--;
+        reply.conflictIndex = first;
         this.log.truncateFrom(args.prevLogIndex);
         this.resetElectionTimer();
         this.sendMessage(args.leaderId, reply);
@@ -444,9 +449,11 @@ export class RaftNode<T = unknown> {
       }
       this.advanceCommitIndex();
     } else {
-      // Decrement nextIndex and retry
+      // Back off and retry: jump to the follower's hint when it gives one, but always move
+      // back at least one entry so the retry makes progress
       const ni = this.nextIndex.get(peer) ?? 1;
-      this.nextIndex.set(peer, Math.max(1, ni - 1));
+      const hint = result.conflictIndex ?? ni - 1;
+      this.nextIndex.set(peer, Math.max(1, Math.min(hint, ni - 1)));
       this.sendAppendEntriesTo(peer);
     }
   }
@@ -498,6 +505,10 @@ export class RaftNode<T = unknown> {
       if (replicaCount >= majority) {
         this.commitIndex = n;
         this.applyCommitted();
+        // Tell followers about the new commit index right away instead of waiting for the
+        // next heartbeat, so they apply the entry with one round trip of delay rather than
+        // up to a full heartbeat interval.
+        this.sendAppendEntriesToAll();
         break;
       }
     }

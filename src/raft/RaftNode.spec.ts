@@ -1261,3 +1261,197 @@ test('all nodes converge on the same log after replication', async (t) => {
 
   Object.values(nodes).forEach((n) => n.destroy());
 });
+
+// ---------------------------------------------------------------------------
+// Commit notification and fast log back-off
+// ---------------------------------------------------------------------------
+
+/** Elects `L` leader over `peers` by answering its first RequestVote by hand. */
+async function electLeader(peers: string[]) {
+  const log = new InMemoryRaftLog<string>();
+  // fast election, but a heartbeat that never fires during the test
+  const node = new RaftNode<string>('L', log, {
+    electionTimeoutMin: 20,
+    electionTimeoutMax: 30,
+    heartbeatInterval: 100_000,
+  });
+  const sent: SentMessage[] = [];
+  node.sendMessage = (to, message) => sent.push({ to, message });
+  node.start(peers);
+  while (!sent.some((s) => s.message.type === 'RequestVote')) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  for (const p of peers) {
+    node.handleMessage(p, {
+      type: 'RequestVoteResult',
+      term: node.getCurrentTerm(),
+      voteGranted: true,
+    });
+  }
+  sent.length = 0;
+  return { node, log, sent };
+}
+
+test('leader notifies followers of a new commit index immediately, without waiting for a heartbeat', async (t) => {
+  const { node, sent } = await electLeader(['F1', 'F2']);
+  t.true(node.isLeader());
+  node.propose('x');
+  sent.length = 0;
+
+  // F1 acknowledges: a majority (L + F1) has the entry, so it commits
+  node.handleMessage('F1', {
+    type: 'AppendEntriesResult',
+    term: node.getCurrentTerm(),
+    success: true,
+    responderId: 'F1',
+    matchIndex: 1,
+  });
+  t.is(node.getCommitIndex(), 1);
+  const notified = sent
+    .filter((s) => s.message.type === 'AppendEntries')
+    .map((s) => ({
+      to: s.to,
+      leaderCommit: (s.message as AppendEntriesArgs<string>).leaderCommit,
+    }));
+  t.deepEqual(
+    notified.sort((a, b) => a.to.localeCompare(b.to)),
+    [
+      { to: 'F1', leaderCommit: 1 },
+      { to: 'F2', leaderCommit: 1 },
+    ]
+  );
+
+  // a further ack that does not advance the commit index sends nothing
+  sent.length = 0;
+  node.handleMessage('F2', {
+    type: 'AppendEntriesResult',
+    term: node.getCurrentTerm(),
+    success: true,
+    responderId: 'F2',
+    matchIndex: 1,
+  });
+  t.is(sent.length, 0);
+  node.destroy();
+});
+
+test('followers apply committed entries one round trip after the leader (synchronous cluster)', async (t) => {
+  const logs: Record<string, InMemoryRaftLog<string>> = {};
+  const nodes: Record<string, RaftNode<string>> = {};
+  const committed: Record<string, string[]> = { A: [], B: [], C: [] };
+  for (const id of ['A', 'B', 'C']) {
+    logs[id] = new InMemoryRaftLog<string>();
+    nodes[id] = new RaftNode<string>(
+      id,
+      logs[id],
+      id === 'A'
+        ? {
+            electionTimeoutMin: 20,
+            electionTimeoutMax: 30,
+            heartbeatInterval: 100_000,
+          }
+        : OPTS
+    );
+    nodes[id].on('committed', (e) => committed[id].push(e.command));
+  }
+  for (const [id, n] of Object.entries(nodes)) {
+    n.sendMessage = (to, message) => nodes[to]?.handleMessage(id, message);
+  }
+  nodes.A.start(['B', 'C']);
+  nodes.B.start(['A', 'C']);
+  nodes.C.start(['A', 'B']);
+  while (!nodes.A.isLeader()) await new Promise((r) => setTimeout(r, 5));
+
+  nodes.A.propose('hello');
+  // no heartbeat can fire (100 s), yet every node has applied the entry
+  t.deepEqual(committed, { A: ['hello'], B: ['hello'], C: ['hello'] });
+  for (const n of Object.values(nodes)) n.destroy();
+});
+
+test('follower with a short log hints the index right after its last entry', (t) => {
+  const { node, sent } = createNode('F', ['L']);
+  node.handleMessage('L', {
+    type: 'AppendEntries',
+    term: 1,
+    leaderId: 'L',
+    prevLogIndex: 7,
+    prevLogTerm: 1,
+    entries: [],
+    leaderCommit: 0,
+  } as AppendEntriesArgs<string>);
+  const reply = sent.find((s) => s.message.type === 'AppendEntriesResult')!
+    .message as AppendEntriesResult;
+  t.false(reply.success);
+  t.is(reply.conflictIndex, 1);
+  node.destroy();
+});
+
+test('follower with a conflicting term hints the first index of that term and truncates', (t) => {
+  const { node, log, sent } = createNode('F', ['L']);
+  log.append([
+    { term: 1, command: 'a' },
+    { term: 1, command: 'b' },
+    { term: 2, command: 'c' },
+    { term: 2, command: 'd' },
+    { term: 2, command: 'e' },
+  ]);
+  node.handleMessage('L', {
+    type: 'AppendEntries',
+    term: 3,
+    leaderId: 'L',
+    prevLogIndex: 5,
+    prevLogTerm: 3,
+    entries: [],
+    leaderCommit: 0,
+  } as AppendEntriesArgs<string>);
+  const reply = sent.find((s) => s.message.type === 'AppendEntriesResult')!
+    .message as AppendEntriesResult;
+  t.false(reply.success);
+  t.is(reply.conflictIndex, 3);
+  t.is(log.lastIndex(), 4);
+  node.destroy();
+});
+
+test('leader jumps straight to the follower hint, but always moves back at least one entry', async (t) => {
+  const { node, sent } = await electLeader(['F', 'G']);
+  for (let i = 0; i < 10; i++) node.propose(`e${i}`);
+  // F had caught up once (nextIndex 11), then reports a conflict
+  node.handleMessage('F', {
+    type: 'AppendEntriesResult',
+    term: node.getCurrentTerm(),
+    success: true,
+    responderId: 'F',
+    matchIndex: 10,
+  });
+  sent.length = 0;
+  const fail = (conflictIndex?: number) =>
+    node.handleMessage('F', {
+      type: 'AppendEntriesResult',
+      term: node.getCurrentTerm(),
+      success: false,
+      responderId: 'F',
+      matchIndex: 0,
+      conflictIndex,
+    });
+  const lastToF = () =>
+    sent
+      .filter((s) => s.to === 'F' && s.message.type === 'AppendEntries')
+      .pop()!.message as AppendEntriesArgs<string>;
+
+  // nextIndex for F starts at 11: a hint of 3 jumps there in one step
+  fail(3);
+  t.is(lastToF().prevLogIndex, 2);
+  t.deepEqual(
+    lastToF().entries.map((e) => e.command),
+    ['e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8', 'e9']
+  );
+  // a stale or bogus hint ahead of nextIndex still moves back by one
+  fail(50);
+  t.is(lastToF().prevLogIndex, 1);
+  // no hint: plain decrement (older followers)
+  fail();
+  t.is(lastToF().prevLogIndex, 0);
+  // never below index 1
+  fail(0);
+  t.is(lastToF().prevLogIndex, 0);
+  node.destroy();
+});
